@@ -189,8 +189,10 @@ class VideoRenderer:
                             completed_ids.append(ann.instruction.id)
                         else:
                             dur = max(0.01, ann.draw_end - ann.draw_start)
-                            # Ensure the very first frame with t >= draw_start renders the opening stroke
-                            prog = max(0.02, (t - ann.draw_start) / dur)
+                            lin = max(0.02, min(1.0, (t - ann.draw_start) / dur))
+                            # Gentle organic pen acceleration while preserving exact start/end sync
+                            smooth = lin * lin * (3.0 - 2.0 * lin)
+                            prog = max(0.02, min(1.0, 0.7 * lin + 0.3 * smooth))
                             active_items.append((ann, prog))
 
                     static_key = tuple(completed_ids)

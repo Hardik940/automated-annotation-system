@@ -13,14 +13,7 @@ __pycache__/
 .pytest_cache/
 
 # Output & temporary processing artifacts
-output/.cache/
-output/*.mp4
-output/*.wav
-output/*.mp3
-output/*.png
-output/*.jpg
-output/*.json
-output/*.log
+output/*
 !output/.gitkeep
 input/user_*
 input/*.mp4

@@ -94,11 +94,14 @@ class OCREngine:
 
     @staticmethod
     def _classify_text(text: str) -> str:
-        if _FORMULA_RE.search(text) and any(ch.isdigit() or ch == "=" for ch in text):
-            return "formula"
-        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:\s*[a-zA-Z/²^]+)?", text.strip()):
+        stripped = text.strip()
+        if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:\s*[a-zA-Z/²³^]+)?", stripped):
             return "number"
-        if len(text) <= 12 and text.isupper():
+        if _FORMULA_RE.search(stripped) and any(ch.isdigit() or ch == "=" for ch in stripped):
+            return "formula"
+        # Only treat single-letter/point identifiers (e.g. 'A', 'B', 'P1') as diagram labels,
+        # not multi-letter uppercase watermarks or section tags like 'PW', 'NEET', 'Q1.'
+        if re.fullmatch(r"[A-Z](?:\d|')?", stripped):
             return "label"
         return "text"
 
@@ -107,10 +110,15 @@ class OCREngine:
         line_text: str, line_bbox: BoundingBox, start_idx: int
     ) -> List[OCRTextElement]:
         """Estimate tighter bounding boxes for numeric values inside a longer text line."""
+        from annotation.matcher import _CHAR_WEIGHTS
+
         sub_elements: List[OCRTextElement] = []
         total_len = max(len(line_text), 1)
         if total_len < 6:
             return sub_elements
+
+        weights = [_CHAR_WEIGHTS.get(ch, 1.0) for ch in line_text]
+        total_w = max(sum(weights), 1.0)
 
         for match in _NUMBER_UNIT_RE.finditer(line_text):
             matched_str = match.group(0).strip()
@@ -128,12 +136,16 @@ class OCREngine:
             if (char_end - char_start) >= total_len - 2:
                 continue
 
-            sub_x = line_bbox.x + int(round((char_start / total_len) * line_bbox.width))
-            sub_w = max(16, int(round(((char_end - char_start) / total_len) * line_bbox.width)))
+            prefix_w = sum(weights[:char_start])
+            span_w = sum(weights[char_start:char_end])
+            sub_x = line_bbox.x + int(round((prefix_w / total_w) * line_bbox.width))
+            sub_w = max(16, int(round((span_w / total_w) * line_bbox.width)))
+            sub_x = max(line_bbox.x, min(sub_x, line_bbox.x2 - 8))
+            sub_w = min(line_bbox.width, min(sub_w + 4, line_bbox.x2 - sub_x + 4))
             sub_bbox = BoundingBox(
                 x=max(0, sub_x - 2),
                 y=line_bbox.y,
-                width=min(line_bbox.width, sub_w + 4),
+                width=max(12, sub_w),
                 height=line_bbox.height,
                 confidence=line_bbox.confidence,
             )

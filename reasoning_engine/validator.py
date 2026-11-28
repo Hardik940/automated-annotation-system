@@ -50,7 +50,11 @@ def check_arithmetic_equality(text: str) -> Optional[Tuple[bool, str]]:
     or (is_valid, message) for purely numeric equations.
     """
     cleaned = normalize_latex_math(text).replace("×", "*").replace("÷", "/").replace("²", "**2").replace("³", "**3")
-    cleaned = re.sub(r"\b(m/s\*\*2|m/s\^?2|m/s|km/h|s|m|kg|N|J)\b", "", cleaned)
+    cleaned = re.sub(
+        r"(?<![a-zA-Z])(m/s\*\*2|m/s\^?2|m/s|km/h|mol/L|Hz|Pa|kg|cm|mm|km|mol|s|m|g|N|J|W|V|A|°)\b",
+        "",
+        cleaned,
+    )
     if "=" not in cleaned:
         return None
 
@@ -123,20 +127,29 @@ class AnnotationPlanValidator:
                     )
                     continue
 
-            # 5. Duplicate annotation detection (allow re-highlighting if > 2s apart)
+            # 5. Duplicate annotation detection (allow re-highlighting if >= 4s apart)
             if inst.action == "draw":
                 dedup_key = (inst.type, inst.content.strip().lower())
                 if dedup_key in seen_draws and (inst.start_time - seen_draws[dedup_key]) < 5.0:
                     warnings.append(f"{ann_id}: dropped duplicate draw '{inst.content}'")
                     continue
                 seen_draws[dedup_key] = inst.start_time
+            elif inst.action == "highlight":
+                h_target = (inst.target or inst.content).strip().lower()
+                h_key = ("highlight", h_target)
+                if h_key in seen_draws and (inst.start_time - seen_draws[h_key]) < 4.0:
+                    warnings.append(f"{ann_id}: dropped duplicate highlight '{inst.content}'")
+                    continue
+                seen_draws[h_key] = inst.start_time
 
             # 6. Bounding-box validation against image dimensions if explicit position is given
             if inst.position is not None and image_analysis is not None:
                 px, py = inst.position
-                if px < 0 or py < 0:
-                    warnings.append(f"{ann_id}: clamped negative position {inst.position}")
-                    inst.position = [max(0, px), max(0, py)]
+                max_x = max(0, image_analysis.width - 1)
+                max_y = max(0, image_analysis.height - 1)
+                if px < 0 or py < 0 or px > max_x or py > max_y:
+                    warnings.append(f"{ann_id}: clamped out-of-bounds position {inst.position}")
+                    inst.position = [max(0, min(px, max_x)), max(0, min(py, max_y))]
 
             # 7. Arithmetic consistency check
             if inst.content and inst.action in ("draw", "update"):

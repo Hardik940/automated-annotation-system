@@ -175,7 +175,11 @@ class AnnotationReasoner:
             if response is None:
                 raise last_exc or RuntimeError("Empty Gemini response")
             api_elapsed = time.perf_counter() - t_api_start
-            raw_text = response.text or ""
+            raw_text = (response.text or "").strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.strip("`")
+                if raw_text.lower().startswith("json"):
+                    raw_text = raw_text[4:].strip()
             gemini_plan = _GeminiAnnotationPlan(**json.loads(raw_text))
             plan = AnnotationPlan(
                 annotations=[
