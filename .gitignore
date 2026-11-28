@@ -1,0 +1,35 @@
+# Secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Output & temporary processing artifacts
+output/.cache/
+output/*.mp4
+output/*.wav
+output/*.mp3
+output/*.png
+output/*.jpg
+output/*.json
+output/*.log
+!output/.gitkeep
+input/user_*
+input/*.mp4
+input/*.wav
+input/*.mp3
+tmp/
+temp/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
