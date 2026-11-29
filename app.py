@@ -338,7 +338,7 @@ with col2:
         st.markdown('<div class="card-label">Step 2</div><div class="card-heading">Teacher Narration</div>', unsafe_allow_html=True)
         aud_file = st.file_uploader(
             "Upload Teacher Audio (MP3, WAV, M4A, OGG)",
-            type=["mp3", "wav", "m4a", "ogg", "flac", "aac"],
+            type=["audio/*", "mp3", "wav", "m4a", "ogg", "flac", "aac"],
             label_visibility="collapsed",
         )
         if aud_file is not None:
