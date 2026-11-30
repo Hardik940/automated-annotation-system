@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from deepgram import DeepgramClient
 
@@ -13,6 +15,8 @@ from config import (
     TRANSCRIPT_OUTPUT_PATH,
     get_deepgram_api_key,
     get_deepgram_model,
+    get_ffmpeg_binary,
+    get_ffprobe_binary,
     get_transcription_language,
     is_api_key_configured,
 )
@@ -20,6 +24,18 @@ from image_analyzer.image_parser import validate_audio
 from schemas import TranscriptResult, WordTimestamp
 
 logger = logging.getLogger("automated_annotation.transcriber")
+
+
+_AUDIO_MIME_TYPES: Dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".mpeg": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+}
 
 
 class TranscriptionError(RuntimeError):
@@ -38,6 +54,78 @@ class AudioTranscriber:
         self.api_key = api_key if api_key is not None else get_deepgram_api_key()
         self.model = model or get_deepgram_model()
         self.language = language or get_transcription_language()
+
+    @staticmethod
+    def _is_mp3_elementary_stream(path: Path) -> bool:
+        """Check whether an .mpeg file is already a plain MP3 stream that Deepgram accepts directly."""
+        ffprobe = get_ffprobe_binary()
+        if not ffprobe:
+            return False
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return False
+            info = json.loads(res.stdout)
+            fmt = str(info.get("format", {}).get("format_name", "")).lower()
+            audio_codecs = [
+                str(s.get("codec_name", "")).lower()
+                for s in info.get("streams", [])
+                if s.get("codec_type") == "audio"
+            ]
+            return "mp3" in fmt.split(",") and audio_codecs == ["mp3"]
+        except Exception:
+            return False
+
+    @classmethod
+    def _prepare_audio_for_deepgram(cls, path: Path) -> Tuple[bytes, str]:
+        """Return (audio_bytes, content_type) compatible with Deepgram without mutating original file."""
+        ext = path.suffix.lower()
+        if ext == ".mpeg" and not cls._is_mp3_elementary_stream(path):
+            ffmpeg = get_ffmpeg_binary()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                wav_path = Path(tmpdir) / "converted.wav"
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(path),
+                        "-vn",
+                        "-acodec",
+                        "pcm_s16le",
+                        "-ar",
+                        "16000",
+                        "-ac",
+                        "1",
+                        str(wav_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if res.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size == 0:
+                    raise TranscriptionError(
+                        f"FFmpeg failed to transcode .mpeg audio for transcription: {res.stderr[:300]}"
+                    )
+                logger.info("Transcoded .mpeg container/codec to temporary WAV for Deepgram (%s)", path.name)
+                return wav_path.read_bytes(), "audio/wav"
+
+        mime_type = _AUDIO_MIME_TYPES.get(ext, "application/octet-stream")
+        return path.read_bytes(), mime_type
 
     def transcribe(
         self,
@@ -64,7 +152,7 @@ class AudioTranscriber:
 
         try:
             client = DeepgramClient(api_key=self.api_key)
-            audio_bytes = path.read_bytes()
+            audio_bytes, content_type = self._prepare_audio_for_deepgram(path)
 
             kwargs: Dict[str, Any] = {
                 "request": audio_bytes,
@@ -72,6 +160,7 @@ class AudioTranscriber:
                 "smart_format": True,
                 "punctuate": True,
                 "numerals": True,
+                "request_options": {"additional_headers": {"Content-Type": content_type}},
             }
             if self.language and self.language.lower() != "auto":
                 kwargs["language"] = self.language

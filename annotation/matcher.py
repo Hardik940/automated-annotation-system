@@ -132,9 +132,10 @@ def normalize_spoken_numbers(text: str) -> str:
 
 def normalize_math_phrase(text: str) -> str:
     """Normalize spoken/OCR educational phrases for consistent comparison."""
-    s = normalize_spoken_numbers(text)
+    # Convert Unicode superscripts before normalize_spoken_numbers (whose regex drops non-ASCII \w)
+    s = text.replace("²", "2").replace("³", "3")
+    s = normalize_spoken_numbers(s)
     s = s.replace("metres", "meters")
-    s = s.replace("²", "2").replace("³", "3")
     # Separate concatenated OCR digits+letters only when followed by >=2 letters (e.g. '5seconds' -> '5 seconds', not '6t2')
     s = re.sub(r"(\d)([a-zA-Z]{2,})", r"\1 \2", s)
     # Fix common STT artifact where 'second' is transcribed as '2nd'
@@ -226,6 +227,59 @@ def _find_phrase_span_in_line(line_text: str, query_text: str) -> Optional[Tuple
     return None
 
 
+_MCQ_OPTION_RE = re.compile(r"^\s*(?:\(([a-eA-E1-5])\)|([a-eA-E1-5])[).:])\s*(.+)$")
+
+
+def find_matching_mcq_option(
+    answer_text: str,
+    elements: List[OCRTextElement],
+) -> Optional[OCRTextElement]:
+    """Match a final answer or spoken option label (e.g. 't = 4 s', 'Option B', '(B) 4')
+    to the complete MCQ option OCR element (label + answer text).
+    """
+    if not answer_text or not elements:
+        return None
+
+    options: List[Tuple[str, str, OCRTextElement]] = []
+    for elem in elements:
+        m = _MCQ_OPTION_RE.match(elem.text)
+        if m:
+            lbl = (m.group(1) or m.group(2) or "").strip().lower()
+            val = m.group(3).strip()
+            options.append((lbl, val, elem))
+
+    if not options:
+        return None
+
+    # 1. Explicit option label match (e.g. 'Option B', '(B) 4', 'option number b')
+    lbl_match = re.search(r"(?:\boption(?:\s+number)?\s+|\()([a-eA-E1-5])\b\)?", answer_text, re.IGNORECASE)
+    if lbl_match:
+        target_lbl = lbl_match.group(1).lower()
+        for lbl, _, elem in options:
+            if lbl == target_lbl:
+                return elem
+
+    # 2. Match RHS value of answer (e.g. 't = 4 s' -> '4 s', 'd = 5 units' -> '5 units')
+    rhs = answer_text.split("=")[-1].strip() if "=" in answer_text else answer_text.strip()
+    rhs_norm = normalize_math_phrase(rhs)
+    rhs_nums = extract_numbers(rhs)
+
+    matches: List[OCRTextElement] = []
+    for _, val, elem in options:
+        val_norm = normalize_math_phrase(val)
+        if rhs_norm and (rhs_norm == val_norm or rhs_norm in val_norm or val_norm in rhs_norm):
+            matches.append(elem)
+            continue
+        if rhs_nums:
+            val_nums = extract_numbers(val)
+            if len(val_nums) == len(rhs_nums) and all(
+                abs(a - b) < 1e-6 for a, b in zip(rhs_nums, val_nums)
+            ):
+                matches.append(elem)
+
+    return matches[0] if len(matches) == 1 else None
+
+
 def match_highlight_target(
     query_content: str,
     query_target: Optional[str],
@@ -265,37 +319,60 @@ def match_highlight_target(
                 continue
 
         norm_elem = normalize_math_phrase(elem.text)
+        compact_elem = re.sub(r"\s+", "", norm_elem)
         best_elem_score = 0.0
         result_box = (elem.bbox.x, elem.bbox.y, elem.bbox.width, elem.bbox.height)
+        is_mcq_option = bool(_MCQ_OPTION_RE.match(elem.text))
 
         for q_raw, q_norm in zip(queries, norm_queries):
             if not q_norm:
                 continue
-            if q_norm == norm_elem:
+            compact_q = re.sub(r"\s+", "", q_norm)
+            if q_norm == norm_elem or (compact_q and compact_q == compact_elem):
                 best_elem_score = max(best_elem_score, 1.0)
-            elif q_norm in norm_elem:
-                # Prefer tightest match; if elem is a full sentence line, refine to substring box
-                span = _find_phrase_span_in_line(elem.text, q_raw)
-                if span is not None:
-                    result_box = _proportional_span_box(elem.text, elem.bbox, span[0], span[1])
-                    best_elem_score = max(best_elem_score, 0.92)
+            elif q_norm in norm_elem or (len(compact_q) >= 2 and compact_q in compact_elem):
+                # For MCQ options, highlight the complete option (label + answer text), not a tiny digit sub-box
+                if is_mcq_option:
+                    best_elem_score = max(best_elem_score, 0.96)
                 else:
-                    # Only allow whole-element match if element is already short/tight
-                    ratio = len(q_norm) / max(len(norm_elem), 1)
-                    if ratio >= 0.5:
-                        best_elem_score = max(best_elem_score, 0.7 + 0.25 * ratio)
+                    span = _find_phrase_span_in_line(elem.text, q_raw)
+                    if span is not None:
+                        result_box = _proportional_span_box(elem.text, elem.bbox, span[0], span[1])
+                        best_elem_score = max(best_elem_score, 0.92)
+                    else:
+                        ratio = len(compact_q) / max(len(compact_elem), 1)
+                        if ratio >= 0.45:
+                            best_elem_score = max(best_elem_score, 0.7 + 0.25 * ratio)
             else:
                 q_tokens = set(q_norm.split())
                 e_tokens = set(norm_elem.split())
                 if q_tokens and e_tokens:
                     overlap = len(q_tokens & e_tokens) / len(q_tokens)
-                    if overlap >= 0.65 and (not query_nums or elem.element_type == "number"):
-                        best_elem_score = max(best_elem_score, 0.65 * overlap)
+                    if overlap >= 0.65 and (not query_nums or elem.element_type == "number" or is_mcq_option):
+                        best_elem_score = max(best_elem_score, (0.90 if is_mcq_option else 0.65) * overlap)
 
         if best_elem_score >= min_confidence:
             # Slightly prefer tighter sub-elements over full lines when scores are close
             tie_bonus = 0.03 if elem.element_type == "number" else 0.0
             candidates.append((best_elem_score + tie_bonus, result_box, elem.text))
+
+    if not candidates:
+        mcq_fallback = find_matching_mcq_option(primary_query, elements) or (
+            find_matching_mcq_option(query_target, elements) if query_target else None
+        )
+        if mcq_fallback is not None:
+            return (mcq_fallback.bbox.x, mcq_fallback.bbox.y, mcq_fallback.bbox.width, mcq_fallback.bbox.height)
+
+    if not candidates and query_nums:
+        numeric_matches = [
+            e for e in elements
+            if all(any(abs(qn - en) < 1e-6 for en in extract_numbers(e.text)) for qn in query_nums)
+        ]
+        tight = [e for e in numeric_matches if e.element_type in ("formula", "number")] or numeric_matches
+        if len(tight) == 1:
+            e = tight[0]
+            logger.info("Highlight '%s' matched via unique numeric fallback to %s ('%s').", primary_query, e.id, e.text)
+            return (e.bbox.x, e.bbox.y, e.bbox.width, e.bbox.height)
 
     if not candidates:
         logger.warning(

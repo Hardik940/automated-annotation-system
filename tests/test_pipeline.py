@@ -1270,3 +1270,126 @@ def test_wrapping_keeps_math_expressions_together_and_scales_to_1_10_first() -> 
     for line in by_id["p_assume"].instruction.content.split("\n"):
         assert not line.strip().endswith("+")
         assert not line.strip().startswith("+")
+
+
+def test_mpeg_audio_upload_validation_and_pipeline(tmp_path: Path) -> None:
+    """Verify .mpeg is accepted by Streamlit uploader, validated, prepared for Deepgram, and muxed to MP4."""
+    import subprocess
+    import streamlit.elements.widgets.file_uploader as fu
+    from audio_processor.transcriber import AudioTranscriber
+    from config import SUPPORTED_AUDIO_EXTENSIONS, get_ffmpeg_binary
+
+    assert ".mpeg" in SUPPORTED_AUDIO_EXTENSIONS
+    norm = fu.normalize_upload_file_type(["audio/*", "mp3", "wav", "m4a", "ogg", "flac", "aac", "mpeg"])
+    assert ".mpeg" in norm and "audio/*" in norm
+
+    demo_img, demo_aud = ensure_demo_assets()
+    ffmpeg = get_ffmpeg_binary()
+
+    # 1. True MPEG-PS (.mpeg container with mp2 codec) -> transcoded to WAV for Deepgram, original kept for video
+    mpeg_ps = tmp_path / "sample_ps.mpeg"
+    subprocess.run(
+        [ffmpeg, "-y", "-i", str(demo_aud), "-f", "mpeg", "-c:a", "mp2", str(mpeg_ps)],
+        check=True, capture_output=True,
+    )
+    dur = validate_audio(mpeg_ps)
+    assert dur > 1.0
+    raw_bytes, mime = AudioTranscriber._prepare_audio_for_deepgram(mpeg_ps)
+    assert mime == "audio/wav"
+    assert raw_bytes[:4] == b"RIFF"
+
+    # 2. MP3-encoded .mpeg -> passed directly as audio/mpeg without re-encoding
+    mpeg_mp3 = tmp_path / "sample_mp3.mpeg"
+    subprocess.run(
+        [ffmpeg, "-y", "-i", str(demo_aud), "-f", "mp3", "-c:a", "libmp3lame", str(mpeg_mp3)],
+        check=True, capture_output=True,
+    )
+    _, mime2 = AudioTranscriber._prepare_audio_for_deepgram(mpeg_mp3)
+    assert mime2 == "audio/mpeg"
+
+    # 3. End-to-end pipeline muxes original .mpeg audio into verified MP4
+    out_mp4 = tmp_path / "mpeg_out.mp4"
+    res = run_pipeline(
+        image_path=demo_img,
+        audio_path=mpeg_ps,
+        output_video_path=out_mp4,
+        transcript_path=tmp_path / "tr.json",
+        plan_path=tmp_path / "pl.json",
+        override_transcript=TranscriptResult(
+            audio_path=str(mpeg_ps), duration=dur, full_transcript="test", transcription=[WordTimestamp(word="test", start=0.5, end=1.0)]
+        ),
+        override_plan=AnnotationPlan(annotations=[]),
+    )
+    assert res.verified is True
+    assert out_mp4.exists() and out_mp4.stat().st_size > 10_000
+
+
+def test_handwriting_renders_sqrt_symbol_and_extended_overbar() -> None:
+    """sqrt(25), sqrt(x), and sqrt(a^2 + b^2) must render √ + extended overbar, not literal 'sqrt'."""
+    from annotation.handwriting import HandwritingRenderer, _normalize_math_text
+    from annotation.planner import ScheduledAnnotation
+
+    assert _normalize_math_text("sqrt(25)") == "√25"
+    assert _normalize_math_text("sqrt(x)") == "√x"
+    assert _normalize_math_text("sqrt(a^2 + b^2)") == "√(a² + b²)"
+
+    renderer = HandwritingRenderer()
+    for idx, expr in enumerate(("sqrt(25)", "sqrt(x)", "sqrt(a^2 + b^2)")):
+        sched = ScheduledAnnotation(
+            instruction=AnnotationInstruction(
+                id=f"sqrt_{idx}", type="formula", action="draw", content=expr, start_time=1.0, color="blue"
+            ),
+            x=80,
+            y=120,
+            width=400,
+            height=70,
+            draw_start=1.0,
+            draw_end=3.0,
+            font_scale=1.35,
+        )
+        strokes, bbox = renderer._build_text_strokes(sched)
+        # Stroke 0 is '√', Stroke 1 is the extended vinculum bar spanning well past '√'
+        assert len(strokes) >= 3
+        radical_max_x = max(pt[0] for pt in strokes[0])
+        bar_max_x = max(pt[0] for pt in strokes[1])
+        assert bar_max_x > radical_max_x + 25, f"Overbar did not extend over '{expr}'"
+        assert bbox[2] >= bar_max_x
+
+
+def test_highlight_existing_equation_and_complete_mcq_option() -> None:
+    """Case 1: Existing Unicode equation matches OCR; Case 2: MCQ option highlights full label+text (3 or 5 options)."""
+    from annotation.matcher import find_matching_mcq_option, match_highlight_target
+
+    elems = [
+        OCRTextElement(
+            id="ocr_eq",
+            text="(at t= 0) is given by s= 6t2- t3.",
+            bbox=BoundingBox(x=33, y=173, width=759, height=81),
+            element_type="formula",
+        ),
+        OCRTextElement(id="opt_a", text="(A) 2", bbox=BoundingBox(x=30, y=470, width=126, height=70), element_type="label"),
+        OCRTextElement(id="opt_b", text="(B) 4", bbox=BoundingBox(x=30, y=555, width=126, height=74), element_type="label"),
+        OCRTextElement(id="opt_c", text="(C) 6", bbox=BoundingBox(x=30, y=640, width=126, height=70), element_type="label"),
+    ]
+
+    # Case 1: Unicode equation 's = 6t² - t³' matches OCR 's= 6t2- t3.'
+    eq_box = match_highlight_target("s = 6t² - t³", "s = 6t² - t³", elems)
+    assert eq_box is not None and eq_box[2] > 150
+
+    # Case 2: Complete MCQ option box (126px wide, includes '(B)' + '4') even when queried by '4' or 'Option B'
+    assert match_highlight_target("Option B", "4", elems) == (30, 555, 126, 74)
+    assert match_highlight_target("4", None, elems) == (30, 555, 126, 74)
+    assert find_matching_mcq_option("t = 4 s", elems).id == "opt_b"
+
+    # Planner auto-highlights complete MCQ option when final answer 't = 4 s' is scheduled without an explicit highlight
+    img_res = ImageAnalysisResult(image_path="x.png", width=1400, height=900, full_text="...", elements=elems)
+    plan = AnnotationPlan(
+        annotations=[
+            AnnotationInstruction(id="final_ans", type="calculation", action="draw", content="t = 4 s", start_time=10.0, color="red")
+        ]
+    )
+    _, sched = AnnotationPlanner().schedule(plan, img_res, audio_duration=20.0)
+    hls = [s for s in sched if s.instruction.action == "highlight"]
+    assert len(hls) == 1
+    assert hls[0].instruction.content == "(B) 4"
+    assert hls[0].visible_until - hls[0].draw_start >= 2.0 - 0.01

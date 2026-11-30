@@ -44,7 +44,7 @@ _GLYPH_STROKES: Dict[str, List[List[Tuple[float, float]]]] = {
     "³": [[(0.24, 0.08), (0.56, 0.04), (0.66, 0.18), (0.42, 0.24), (0.68, 0.32), (0.60, 0.44), (0.24, 0.42)]],
     "→": [[(0.14, 0.52), (0.86, 0.50)], [(0.64, 0.32), (0.86, 0.50), (0.64, 0.70)]],
     "⇒": [[(0.14, 0.42), (0.78, 0.42)], [(0.14, 0.60), (0.78, 0.60)], [(0.56, 0.26), (0.86, 0.51), (0.56, 0.76)]],
-    "√": [[(0.14, 0.56), (0.30, 0.88), (0.52, 0.14), (0.88, 0.14)]],
+    "√": [[(0.14, 0.56), (0.30, 0.88), (0.52, 0.10), (0.86, 0.10)]],
     "a": [[(0.70, 0.42), (0.44, 0.36), (0.22, 0.50), (0.22, 0.78), (0.44, 0.88), (0.68, 0.74), (0.72, 0.40), (0.74, 0.86), (0.84, 0.88)]],
     "b": [[(0.24, 0.08), (0.24, 0.88)], [(0.24, 0.52), (0.52, 0.36), (0.76, 0.48), (0.74, 0.76), (0.50, 0.88), (0.24, 0.80)]],
     "c": [[(0.74, 0.44), (0.50, 0.36), (0.24, 0.50), (0.24, 0.78), (0.50, 0.88), (0.78, 0.80)]],
@@ -156,6 +156,63 @@ def _catmull_rom_spline(pts: List[Tuple[float, float]], subdivisions: int = 4) -
     return smooth
 
 
+def _normalize_math_text(text: str) -> str:
+    """Convert sqrt(...) and ^2/^3 notation into clean Unicode radical/superscript form."""
+    s = text.replace("^2", "²").replace("^3", "³")
+    out: List[str] = []
+    i = 0
+    low = s.lower()
+    while i < len(s):
+        if low.startswith("sqrt(", i):
+            # Find matching closing parenthesis
+            depth = 1
+            j = i + 5
+            while j < len(s) and depth > 0:
+                if s[j] == "(":
+                    depth += 1
+                elif s[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                inner = _normalize_math_text(s[i + 5 : j - 1].strip())
+                # Keep parentheses for compound expressions (e.g. 'a² + b²'), omit for simple terms ('25', 'x')
+                has_op = any(op in inner for op in (" ", "+", "-", "−", "*", "×", "/", "÷"))
+                out.append(f"√({inner})" if has_op else f"√{inner}")
+                i = j
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _find_radicand_spans(text: str) -> Dict[int, int]:
+    """Map each '√' index in normalized text to the exclusive end index of its radicand."""
+    spans: Dict[int, int] = {}
+    i = 0
+    while i < len(text):
+        if text[i] == "√" and i + 1 < len(text):
+            if text[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                while j < len(text) and depth > 0:
+                    if text[j] == "(":
+                        depth += 1
+                    elif text[j] == ")":
+                        depth -= 1
+                    j += 1
+                if depth == 0:
+                    spans[i] = j
+                    i += 1
+                    continue
+            j = i + 1
+            while j < len(text) and (text[j].isalnum() or text[j] in ".²³"):
+                j += 1
+            if j > i + 1:
+                spans[i] = j
+        i += 1
+    return spans
+
+
 def _color_bgr(color_name: str) -> Tuple[int, int, int]:
     rgb = PEN_COLORS.get(color_name.lower().strip(), PEN_COLORS["black"])
     return (rgb[2], rgb[1], rgb[0])
@@ -175,7 +232,9 @@ class HandwritingRenderer:
         if key in self._stroke_cache:
             return self._stroke_cache[key]
 
-        text = scheduled.instruction.content
+        text = _normalize_math_text(scheduled.instruction.content)
+        radicand_spans = _find_radicand_spans(text)
+        active_radicals: List[Tuple[int, float, float, int]] = []  # (insert_idx, start_x, bar_y, end_char_idx)
         cell_h = int(42 * scheduled.font_scale)
         cell_w = int(26 * scheduled.font_scale)
         seed = int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16)
@@ -190,52 +249,74 @@ class HandwritingRenderer:
         for idx, ch in enumerate(text):
             if ch == " ":
                 cursor_x += cell_w * 0.62
-                continue
-            if ch == "\n":
+            elif ch == "\n":
                 cursor_x = float(scheduled.x)
                 cursor_y += cell_h * 1.42
-                continue
+            else:
+                # Controlled organic baseline & width micro-variation (teacher pen feel)
+                jitter_y = (((seed + idx * 19) % 7) - 3) * 0.85
+                width_var = 0.94 + (((seed + idx * 13) % 11) * 0.012)
 
-            # Controlled organic baseline & width micro-variation (teacher pen feel)
-            jitter_y = (((seed + idx * 19) % 7) - 3) * 0.85
-            width_var = 0.94 + (((seed + idx * 13) % 11) * 0.012)
+                glyph = _GLYPH_STROKES.get(ch)
+                if glyph is None and ch.upper() in _GLYPH_STROKES:
+                    glyph = _GLYPH_STROKES[ch.upper()]
 
-            glyph = _GLYPH_STROKES.get(ch)
-            if glyph is None and ch.upper() in _GLYPH_STROKES:
-                glyph = _GLYPH_STROKES[ch.upper()]
+                if glyph is not None:
+                    for stroke in glyph:
+                        raw_pts: List[Tuple[float, float]] = []
+                        for nx, ny in stroke:
+                            # Subtle 6.5-degree natural forward slant
+                            slant_dx = (0.5 - ny) * 0.11 * cell_w
+                            px = cursor_x + nx * cell_w * width_var + slant_dx
+                            py = cursor_y + ny * cell_h + jitter_y
+                            raw_pts.append((px, py))
+                        smooth_pts = _catmull_rom_spline(raw_pts, subdivisions=4)
+                        if len(smooth_pts) >= 2:
+                            all_strokes.append(smooth_pts)
+                            for sx, sy in smooth_pts:
+                                min_px = min(min_px, sx)
+                                min_py = min(min_py, sy)
+                                max_px = max(max_px, sx)
+                                max_py = max(max_py, sy)
+                    if ch == "√" and idx in radicand_spans and all_strokes:
+                        # Anchor vinculum overbar to the top-right end of the √ stroke
+                        peak_x, peak_y = all_strokes[-1][-1]
+                        bar_y = min(float(peak_y), cursor_y + 0.04 * cell_h)
+                        active_radicals.append((len(all_strokes), float(peak_x), bar_y, radicand_spans[idx]))
+                    adv_ratio = _ADVANCE_RATIOS.get(ch, 0.96)
+                    advance = cell_w * adv_ratio * width_var + max(2.0, cell_w * 0.08)
+                else:
+                    # Fallback box only if symbol truly unsupported
+                    box_pts = [
+                        (int(cursor_x + 4), int(cursor_y + cell_h * 0.25)),
+                        (int(cursor_x + cell_w - 4), int(cursor_y + cell_h * 0.25)),
+                        (int(cursor_x + cell_w - 4), int(cursor_y + cell_h * 0.85)),
+                        (int(cursor_x + 4), int(cursor_y + cell_h * 0.85)),
+                        (int(cursor_x + 4), int(cursor_y + cell_h * 0.25)),
+                    ]
+                    all_strokes.append(box_pts)
+                    advance = cell_w * 1.05
 
-            if glyph is not None:
-                for stroke in glyph:
-                    raw_pts: List[Tuple[float, float]] = []
-                    for nx, ny in stroke:
-                        # Subtle 6.5-degree natural forward slant
-                        slant_dx = (0.5 - ny) * 0.11 * cell_w
-                        px = cursor_x + nx * cell_w * width_var + slant_dx
-                        py = cursor_y + ny * cell_h + jitter_y
-                        raw_pts.append((px, py))
-                    smooth_pts = _catmull_rom_spline(raw_pts, subdivisions=4)
-                    if len(smooth_pts) >= 2:
-                        all_strokes.append(smooth_pts)
-                        for sx, sy in smooth_pts:
+                cursor_x += advance
+
+            # Close any radical vinculum overbar whose radicand just finished
+            for r_i in range(len(active_radicals) - 1, -1, -1):
+                ins_idx, start_x, bar_y, end_char_idx = active_radicals[r_i]
+                if idx + 1 >= end_char_idx:
+                    end_x = max(start_x + cell_w * 0.4, cursor_x + 2.0)
+                    mid_x = 0.5 * (start_x + end_x)
+                    bar_pts = _catmull_rom_spline(
+                        [(start_x, bar_y), (mid_x, bar_y - 1.0), (end_x, bar_y)],
+                        subdivisions=4,
+                    )
+                    if len(bar_pts) >= 2:
+                        all_strokes.insert(ins_idx, bar_pts)
+                        for sx, sy in bar_pts:
                             min_px = min(min_px, sx)
                             min_py = min(min_py, sy)
                             max_px = max(max_px, sx)
                             max_py = max(max_py, sy)
-                adv_ratio = _ADVANCE_RATIOS.get(ch, 0.96)
-                advance = cell_w * adv_ratio * width_var + max(2.0, cell_w * 0.08)
-            else:
-                # Fallback box only if symbol truly unsupported
-                box_pts = [
-                    (int(cursor_x + 4), int(cursor_y + cell_h * 0.25)),
-                    (int(cursor_x + cell_w - 4), int(cursor_y + cell_h * 0.25)),
-                    (int(cursor_x + cell_w - 4), int(cursor_y + cell_h * 0.85)),
-                    (int(cursor_x + 4), int(cursor_y + cell_h * 0.85)),
-                    (int(cursor_x + 4), int(cursor_y + cell_h * 0.25)),
-                ]
-                all_strokes.append(box_pts)
-                advance = cell_w * 1.05
-
-            cursor_x += advance
+                    active_radicals.pop(r_i)
 
         if max_px <= min_px:
             bbox = (scheduled.x, scheduled.y, scheduled.x + 60, scheduled.y + cell_h)

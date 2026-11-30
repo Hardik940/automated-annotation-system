@@ -337,8 +337,8 @@ with col2:
     with st.container(border=True):
         st.markdown('<div class="card-label">Step 2</div><div class="card-heading">Teacher Narration</div>', unsafe_allow_html=True)
         aud_file = st.file_uploader(
-            "Upload Teacher Audio (MP3, WAV, M4A, OGG)",
-            type=["audio/*", "mp3", "wav", "m4a", "ogg", "flac", "aac"],
+            "Upload Teacher Audio (MP3, WAV, M4A, OGG, MPEG)",
+            type=["audio/*", "mp3", "wav", "m4a", "ogg", "flac", "aac", "mpeg"],
             label_visibility="collapsed",
         )
         if aud_file is not None:
@@ -347,7 +347,7 @@ with col2:
             st.audio(str(audio_path))
             st.markdown(f'<div class="file-meta">{aud_file.name}</div>', unsafe_allow_html=True)
         else:
-            st.caption("Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC.")
+            st.caption("Supported formats: MP3, WAV, M4A, OGG, FLAC, AAC, MPEG.")
 
 st.write("")
 action_left, action_right = st.columns([3, 1], vertical_alignment="center")

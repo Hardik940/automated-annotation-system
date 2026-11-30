@@ -24,7 +24,7 @@ FINAL_VIDEO_OUTPUT_PATH = OUTPUT_DIR / "final_annotated_video.mp4"
 PIPELINE_LOG_PATH = OUTPUT_DIR / "pipeline.log"
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".webm"}
+SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".webm", ".mpeg"}
 
 VIDEO_WIDTH = 1920
 VIDEO_HEIGHT = 1080
