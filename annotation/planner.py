@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-from annotation.matcher import find_matching_mcq_option, match_highlight_target, normalize_spoken_numbers
+from annotation.matcher import match_highlight_target, normalize_spoken_numbers
 from config import VIDEO_HEIGHT, VIDEO_WIDTH, get_annotation_lead_time
 from reasoning_engine.validator import infer_lifecycle
 from schemas import (
@@ -273,9 +273,8 @@ class AnnotationPlanner:
                     logger.info("Skipping uncertain highlight '%s' (no reliable OCR match).", inst.id)
                     continue
 
-                min_vis_until = min(audio_duration, draw_start + 2.0)
                 vis_until = inst.end_time if inst.end_time and inst.end_time > draw_end else draw_end + 2.4
-                vis_until = min(audio_duration, max(vis_until, min_vis_until))
+                vis_until = min(audio_duration, vis_until)
                 scheduled.append(
                     ScheduledAnnotation(
                         instruction=inst,
@@ -383,54 +382,6 @@ class AnnotationPlanner:
                     font_scale=font_scale,
                 )
             )
-
-        # Auto-highlight matching MCQ option if a final answer matches an option in the image
-        # and no highlight was already scheduled for that option box.
-        existing_hl_boxes = {
-            s.target_box for s in scheduled if s.instruction.action == "highlight" and s.target_box is not None
-        }
-        final_candidates = [
-            s for s in scheduled
-            if s.instruction.action in ("draw", "update")
-            and (s.instruction.color == "red" or s.instruction.type == "correction")
-        ]
-        if final_candidates:
-            final_sched = final_candidates[-1]
-            mcq_elem = find_matching_mcq_option(final_sched.instruction.content, image_analysis.elements)
-            if mcq_elem is not None:
-                opt_box = self._map_box_to_canvas(
-                    (mcq_elem.bbox.x, mcq_elem.bbox.y, mcq_elem.bbox.width, mcq_elem.bbox.height),
-                    placement,
-                )
-                if opt_box not in existing_hl_boxes:
-                    hl_start = min(max(0.0, audio_duration - 0.5), final_sched.draw_start)
-                    hl_end = min(audio_duration, hl_start + 0.45)
-                    hl_vis = min(audio_duration, max(hl_end + 2.0, hl_start + 2.5))
-                    hl_inst = AnnotationInstruction(
-                        id=f"{final_sched.instruction.id}_mcq_hl",
-                        type="highlight",
-                        action="highlight",
-                        lifecycle="temporary",
-                        target=mcq_elem.text,
-                        content=mcq_elem.text,
-                        start_time=hl_start,
-                        end_time=hl_vis,
-                        color="yellow",
-                        reason=f"Auto-highlight matching MCQ option '{mcq_elem.text}'",
-                    )
-                    scheduled.append(
-                        ScheduledAnnotation(
-                            instruction=hl_inst,
-                            x=opt_box[0],
-                            y=opt_box[1],
-                            width=opt_box[2],
-                            height=opt_box[3],
-                            draw_start=hl_start,
-                            draw_end=hl_end,
-                            visible_until=hl_vis,
-                            target_box=opt_box,
-                        )
-                    )
 
         logger.info("Scheduled %d annotations on 1920x1080 canvas", len(scheduled))
         return placement, scheduled

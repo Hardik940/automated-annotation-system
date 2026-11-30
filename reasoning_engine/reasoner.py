@@ -58,9 +58,8 @@ CRITICAL RULES:
    - NEVER transcribe the teacher's full sentences onto the board.
    - ONLY annotate educationally meaningful items: given values, formulas, variable substitutions, step-by-step calculations, labels, diagrams, and final answers.
    - General theory or conversational filler must NOT be written on the board.
-2. HIGHLIGHT EXISTING QUESTION VALUES & MCQ OPTIONS:
-   - When the teacher refers to a value, formula, or equation already present in the question image, emit action="highlight", type="highlight", color="yellow", with `target` and `content` matching the OCR text/value, and set `end_time` ~2.5s after `start_time` so the temporary highlight disappears when no longer needed.
-   - When the final answer matches an existing MCQ option in the image, emit action="highlight", type="highlight", color="yellow" targeting the complete option (label + answer text, e.g. `(B) 4`) instead of rewriting the option text.
+2. HIGHLIGHT EXISTING QUESTION VALUES:
+   - When the teacher refers to a value already present in the question image, emit action="highlight", type="highlight", color="yellow", with `target` and `content` matching the OCR text/value, and set `end_time` ~2.5s after `start_time` so the temporary highlight disappears when no longer needed.
    - Re-highlight if the teacher refers to that value again later.
 3. FORMULA & CALCULATION PROGRESSION (DO NOT SKIP STEPS):
    - Emit EVERY distinct mathematical step the teacher speaks: given conditions (e.g. `t = 0`), formulas (`color="blue"`, `type="formula"`), intermediate differentiation/substitution steps (e.g. `v = 6(2t) - 3t²`, `color="black"`, `type="calculation"`), simplified expressions (`v = 12t - 3t²`), equation setups (`12t - 3t² = 0`), factored forms (`3t(4 - t) = 0`), each solved root (`t = 0 s`, `t - 4 = 0`, `t = 4 s`), and final answers (`color="red"`).

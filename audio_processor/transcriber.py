@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import subprocess
 import tempfile
 from pathlib import Path
@@ -24,6 +25,8 @@ from image_analyzer.image_parser import validate_audio
 from schemas import TranscriptResult, WordTimestamp
 
 logger = logging.getLogger("automated_annotation.transcriber")
+
+_DEEPGRAM_HOST = "api.deepgram.com"
 
 
 _AUDIO_MIME_TYPES: Dict[str, str] = {
@@ -169,7 +172,7 @@ class AudioTranscriber:
 
             response = client.listen.v1.media.transcribe_file(**kwargs)
         except Exception as exc:
-            raise TranscriptionError(f"Deepgram transcription failed: {exc}") from exc
+            raise self._classify_transcription_error(exc) from exc
 
         raw_dict = (
             response.model_dump()
@@ -231,6 +234,67 @@ class AudioTranscriber:
                 )
             )
         return words, full_text
+
+    @staticmethod
+    def _classify_transcription_error(exc: Exception) -> TranscriptionError:
+        """Categorize Deepgram failures safely without logging secrets."""
+        chain: List[BaseException] = []
+        cur: Optional[BaseException] = exc
+        while cur is not None and len(chain) < 10:
+            chain.append(cur)
+            cur = cur.__cause__ or cur.__context__
+
+        status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+        msg_lower = " | ".join(str(e).lower() for e in chain)
+        exc_names = {type(e).__name__.lower() for e in chain}
+
+        if (
+            any(isinstance(e, socket.gaierror) for e in chain)
+            or "nodename nor servname" in msg_lower
+            or "name or service not known" in msg_lower
+            or "temporary failure in name resolution" in msg_lower
+        ):
+            logger.error(
+                "Deepgram DNS resolution failed (host=%s, exc=%s)",
+                _DEEPGRAM_HOST,
+                type(exc).__name__,
+            )
+            return TranscriptionError(
+                f"Deepgram DNS resolution failed for {_DEEPGRAM_HOST}: {exc}. "
+                "Check local network/DNS access."
+            )
+
+        if status in (401, 403) or "unauthorized" in msg_lower or "invalid credentials" in msg_lower:
+            logger.error(
+                "Deepgram authentication failed (host=%s, status=%s, exc=%s)",
+                _DEEPGRAM_HOST,
+                status,
+                type(exc).__name__,
+            )
+            return TranscriptionError(
+                f"Deepgram authentication failed (HTTP {status or '401/403'}): verify DEEPGRAM_API_KEY."
+            )
+
+        if (
+            any(isinstance(e, (TimeoutError, ConnectionError, OSError)) for e in chain)
+            or any(n in exc_names for n in ("connecterror", "timeoutexception", "connecttimeout", "readtimeout"))
+        ):
+            logger.error(
+                "Deepgram network/connection error (host=%s, exc=%s)",
+                _DEEPGRAM_HOST,
+                type(exc).__name__,
+            )
+            return TranscriptionError(
+                f"Deepgram connection error for {_DEEPGRAM_HOST}: {exc}"
+            )
+
+        logger.error(
+            "Deepgram API error (host=%s, status=%s, exc=%s)",
+            _DEEPGRAM_HOST,
+            status,
+            type(exc).__name__,
+        )
+        return TranscriptionError(f"Deepgram transcription failed: {exc}")
 
     @staticmethod
     def load_transcript(json_path: str | Path = TRANSCRIPT_OUTPUT_PATH) -> TranscriptResult:
